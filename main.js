@@ -4,16 +4,43 @@ const { Plugin, ItemView, Notice, PluginSettingTab, Setting, normalizePath, TFil
 
 const VIEW_TYPE = 'worklog-view';
 
+const DEFAULT_STATUSES = [
+  { label: '대기', emoji: '⏳' },
+  { label: '진행중', emoji: '🚧' },
+  { label: '코드리뷰', emoji: '👀' },
+  { label: 'QA', emoji: '🧪' },
+  { label: '배포예정', emoji: '🚀' },
+  { label: '완료', emoji: '✅' },
+];
+
 const DEFAULT_SETTINGS = {
   basePath: '2_Areas/업무관리/업무기록',
   filePrefix: '업무 진행사항 ',
   blockerDefault: '🫥',
+  statusMode: 'text', // 'text' | 'emoji' | 'none'
+  statuses: DEFAULT_STATUSES,
 };
 
 /* ===================== 순수 로직 (HTML 버전 이식) ===================== */
 const INDENT_UNIT = '    ';
 const DATE_RE = /^(\d{4})\/(\d{2})\/(\d{2})\s*$/;
-const ITEM_RE = /^([ \t]*)-\s+(?:\[([ xX])\]\s+)?(.*)$/;
+const ITEM_RE = /^([ \t]*)-\s+(?:\[([^\]]*)\]\s+)?(.*)$/;
+
+function parseStatuses(text) {
+  const out = [];
+  const seen = new Set();
+  for (const line of text.split('\n')) {
+    const l = line.trim();
+    if (!l) continue;
+    const i = l.indexOf(',');
+    const label = (i < 0 ? l : l.slice(0, i)).trim();
+    const emoji = (i < 0 ? '' : l.slice(i + 1)).trim();
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    out.push({ label, emoji });
+  }
+  return out;
+}
 const TODO_HEADER_RE = /^\s*1\.\s*오늘의 할일\s*$/;
 const BLOCKER_HEADER_RE = /^\s*2\.\s*블로커\s*$/;
 
@@ -23,7 +50,11 @@ function fmtSlash({ y, m, d }) { return `${y}/${pad2(m)}/${pad2(d)}`; }
 function slashToInput(d) { return d.replace(/\//g, '-'); }
 function quarterOf(month) { return Math.floor((month - 1) / 3) + 1; }
 
-function parseBlocks(text) {
+// knownLabels: 설정된 말머리 라벨 Set. doneLabel: 옛 [x] 매핑용 완료 라벨.
+// 선행 [토큰]은 알려진 라벨이거나 옛 체크박스(''·' '·x)일 때만 상태로 분류하고,
+// 그 외(예: [API-1234], [WIP])는 텍스트로 보존한다. → 사용자의 일반 대괄호 보호.
+function parseBlocks(text, knownLabels, doneLabel) {
+  const known = knownLabels || new Set();
   const lines = text.split('\n');
   const blocks = [];
   let cur = null, section = null;
@@ -40,24 +71,31 @@ function parseBlocks(text) {
     if (im && section) {
       const indent = im[1].replace(/\t/g, INDENT_UNIT);
       const depth = Math.max(0, Math.floor(indent.length / INDENT_UNIT.length) - 1);
-      const check = im[2] === undefined ? null : (im[2].toLowerCase() === 'x' ? 'x' : ' ');
-      (section === 'todo' ? cur.todo : cur.blocker).push({ depth, check, text: im[3].trim() });
+      let status = null, text = im[3];
+      if (im[2] !== undefined) {
+        const tok = im[2].trim();
+        if (tok === '') status = null;                      // 옛 [ ]
+        else if (tok.toLowerCase() === 'x') status = doneLabel || '완료'; // 옛 [x] → 완료
+        else if (known.has(tok)) status = tok;              // 설정된 라벨
+        else text = `[${im[2]}] ${im[3]}`;                  // 미인식 → 텍스트 보존
+      }
+      (section === 'todo' ? cur.todo : cur.blocker).push({ depth, status, text: text.trim() });
     }
   }
   return blocks;
 }
 
-function buildBlock(dateStr, items, blockers, skipDone, blockerDefault) {
+// 말머리는 파일에 항상 텍스트 [라벨]로 저장한다. tagFor가 '[라벨] ' 또는 ''(사용 안 함)를 돌려준다.
+function buildBlock(dateStr, items, blockers, blockerDefault, tagFor) {
   const date = fmtSlash(parseDateInput(dateStr));
   const lines = [date, '1. 오늘의 할일'];
-  const used = items.filter(it => !(skipDone && it.check === 'x'));
-  if (used.length === 0) {
+  if (items.length === 0) {
     lines.push(INDENT_UNIT + '- ');
   } else {
-    for (const it of used) {
+    for (const it of items) {
       const indent = INDENT_UNIT.repeat(it.depth + 1);
-      const box = it.check === null ? '' : `[${it.check}] `;
-      lines.push(`${indent}- ${box}${it.text}`.replace(/\s+$/, it.text ? '' : ' '));
+      const tag = tagFor ? tagFor(it.status) : (it.status ? `[${it.status}] ` : '');
+      lines.push(`${indent}- ${tag}${it.text}`.replace(/\s+$/, it.text ? '' : ' '));
     }
   }
   lines.push('2. 블로커');
@@ -67,10 +105,12 @@ function buildBlock(dateStr, items, blockers, skipDone, blockerDefault) {
   return lines.join('\n');
 }
 
-function buildSlack(todos, blockers, blockerDefault) {
+// dispFor(status) → 화면/Slack용 말머리 표시(이모지 또는 [라벨], 없으면 '').
+function buildSlack(todos, blockers, blockerDefault, dispFor) {
   const lines = ['1. 오늘의 할일'];
   for (const it of todos.filter(x => x.text && x.text.trim())) {
-    lines.push(INDENT_UNIT.repeat((it.depth || 0) + 1) + '- ' + it.text.trim());
+    const tag = dispFor ? dispFor(it.status) : '';
+    lines.push(INDENT_UNIT.repeat((it.depth || 0) + 1) + '- ' + tag + it.text.trim());
   }
   lines.push('2. 블로커');
   const b = (blockers || []).filter(x => x.text && x.text.trim());
@@ -107,6 +147,10 @@ function writeBlockInto(existing, date, block) {
 module.exports = class WorkLogPlugin extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (!Array.isArray(this.settings.statuses) || this.settings.statuses.length === 0) {
+      this.settings.statuses = DEFAULT_STATUSES.map(s => ({ ...s }));
+    }
+    if (!['text', 'emoji', 'none'].includes(this.settings.statusMode)) this.settings.statusMode = 'text';
     this.registerView(VIEW_TYPE, (leaf) => new WorkLogView(leaf, this));
     this.addRibbonIcon('list-checks', 'WorkLog 열기', () => this.activateView());
     this.addCommand({ id: 'open-worklog', name: 'WorkLog 열기', callback: () => this.activateView() });
@@ -114,6 +158,12 @@ module.exports = class WorkLogPlugin extends Plugin {
   }
   onunload() {}
   async saveSettings() { await this.saveData(this.settings); }
+  // 설정 변경(말머리 모드/목록)을 열려 있는 뷰에 즉시 반영.
+  refreshViews() {
+    this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach(leaf => {
+      if (leaf.view instanceof WorkLogView) leaf.view.rerenderAll();
+    });
+  }
   async activateView() {
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -146,6 +196,28 @@ class WorkLogView extends ItemView {
   getIcon() { return 'list-checks'; }
 
   get s() { return this.plugin.settings; }
+
+  /* ---- 말머리(상태) ---- */
+  get statuses() { return Array.isArray(this.s.statuses) ? this.s.statuses : []; }
+  get statusOn() { return this.s.statusMode !== 'none'; }
+  // 완료(done) = 목록의 마지막 상태. 커스텀 세트에서도 터미널 상태를 따른다.
+  get doneLabel() { return this.statuses.length ? this.statuses[this.statuses.length - 1].label : null; }
+  isDone(it) { return this.statusOn && !!it.status && it.status === this.doneLabel; }
+  emojiOf(label) { const s = this.statuses.find(x => x.label === label); return s ? s.emoji : ''; }
+  get knownLabels() { return new Set(this.statuses.map(s => s.label)); }
+  parse(text) { return parseBlocks(text, this.knownLabels, this.doneLabel); }
+  // 파일 저장용 말머리(항상 텍스트 [라벨], 사용 안 함이면 '').
+  statusTag(status) { return this.statusOn && status ? `[${status}] ` : ''; }
+  // 화면/Slack 표시용 말머리(이모지 또는 [라벨]).
+  statusInline(status) {
+    if (!this.statusOn || !status) return '';
+    return this.s.statusMode === 'emoji' ? (this.emojiOf(status) || status) : `[${status}]`;
+  }
+  defaultStatus() { return this.statusOn && this.statuses.length ? this.statuses[0].label : null; }
+  syncStatusChrome() {
+    if (this.filterFieldEl) this.filterFieldEl.style.display = this.statusOn ? '' : 'none';
+  }
+  rerenderAll() { this.syncStatusChrome(); this.renderItems(); this.renderBlockers(); this.renderSidebar(); }
 
   /* ---- 경로/파일 ---- */
   quarterFileName(year, q) { return `${this.s.filePrefix}${year % 100}-${q}Q.md`; }
@@ -211,13 +283,13 @@ class WorkLogView extends ItemView {
     this.targetBadgeEl = pr.createSpan();
     this.carrySourceEl = pathField.createSpan({ cls: 'wl-path' });
 
-    const filterField = cfg.createDiv('wl-field');
-    filterField.createEl('label', { text: '필터' });
-    const fl = filterField.createEl('label', { cls: 'wl-row' });
+    this.filterFieldEl = cfg.createDiv('wl-field');
+    this.filterFieldEl.createEl('label', { text: '필터' });
+    const fl = this.filterFieldEl.createEl('label', { cls: 'wl-row' });
     this.skipDoneEl = fl.createEl('input', { attr: { type: 'checkbox' } });
     this.skipDoneEl.onchange = () => this.renderItems();
     fl.createSpan({ text: '완료 항목 숨기기' });
-    fl.setAttr('title', '편집기에서 완료([x]) 항목을 숨깁니다. 파일에는 그대로 저장됩니다(보기 전용).');
+    fl.setAttr('title', '편집기에서 완료 상태 항목을 숨깁니다. 파일에는 그대로 저장됩니다(보기 전용).');
 
     const reloadBtn = cfg.createEl('button', { text: '↻ 다시 불러오기' });
     reloadBtn.onclick = async () => { await this.flushSave(); this.refreshTarget(); };
@@ -251,7 +323,7 @@ class WorkLogView extends ItemView {
     const add1 = c1.createDiv('wl-card-body');
     const addItemBtn = add1.createEl('button', { cls: 'wl-add', text: '+ 항목 추가' });
     addItemBtn.onclick = () => {
-      this.items.push({ depth: 0, check: ' ', text: '' });
+      this.items.push({ depth: 0, status: this.defaultStatus(), text: '' });
       this._focusIdx = this.items.length - 1;
       this.renderItems();
       this.scheduleSave();
@@ -296,7 +368,7 @@ class WorkLogView extends ItemView {
     const box = this.itemsEl;
     box.empty();
     const skipDone = this.skipDoneEl.checked;
-    const visible = this.items.filter(it => !(skipDone && it.check === 'x'));
+    const visible = this.items.filter(it => !(skipDone && this.isDone(it)));
     if (visible.length === 0) {
       box.createDiv({ cls: 'wl-empty', text: '항목 없음. "+ 항목 추가"로 추가하세요.' });
       this.updatePreview();
@@ -305,9 +377,9 @@ class WorkLogView extends ItemView {
     }
     let focusEl = null;
     this.items.forEach((it) => {
-      if (skipDone && it.check === 'x') return;
+      if (skipDone && this.isDone(it)) return;
       const idx = this.items.indexOf(it);
-      const done = it.check === 'x';
+      const done = this.isDone(it);
       const row = box.createDiv('wl-item' + (done ? ' done' : ''));
       row.style.marginLeft = (it.depth * 22) + 'px';
 
@@ -329,10 +401,21 @@ class WorkLogView extends ItemView {
       inc.setAttr('title', '들여쓰기');
       inc.onclick = () => { it.depth = Math.min(it.depth + 1, 6); this.renderItems(); this.scheduleSave(); };
 
-      const cls = it.check === 'x' ? 'x' : it.check === ' ' ? 'empty' : 'none';
-      const cyc = row.createEl('button', { cls: 'wl-check ' + cls, text: it.check === null ? '—' : `[${it.check}]` });
-      cyc.setAttr('title', '체크 상태 변경 (—/[ ]/[x])');
-      cyc.onclick = () => { it.check = it.check === null ? ' ' : it.check === ' ' ? 'x' : null; this.renderItems(); this.scheduleSave(); };
+      if (this.statusOn) {
+        const sel = row.createEl('select', { cls: 'wl-status' });
+        sel.createEl('option', { text: '—', value: '' });
+        let known = false;
+        for (const st of this.statuses) {
+          const label = this.s.statusMode === 'emoji' ? (st.emoji || st.label) : st.label;
+          const opt = sel.createEl('option', { text: label, value: st.label });
+          opt.setAttr('title', st.label);
+          if (st.label === it.status) known = true;
+        }
+        if (it.status && !known) sel.createEl('option', { text: this.statusInline(it.status) || it.status, value: it.status });
+        sel.value = it.status || '';
+        sel.setAttr('title', '말머리(상태) 선택');
+        sel.onchange = () => { it.status = sel.value || null; this.renderItems(); this.scheduleSave(); };
+      }
 
       const txt = row.createEl('input', { cls: 'wl-text', attr: { type: 'text' } });
       txt.value = it.text;
@@ -341,7 +424,7 @@ class WorkLogView extends ItemView {
         if (e.key !== 'Enter') return;
         e.preventDefault();
         const at = this.items.indexOf(it);
-        this.items.splice(at + 1, 0, { depth: it.depth, check: ' ', text: '' });
+        this.items.splice(at + 1, 0, { depth: it.depth, status: this.defaultStatus(), text: '' });
         this._focusIdx = at + 1;
         this.renderItems();
         this.scheduleSave();
@@ -407,15 +490,16 @@ class WorkLogView extends ItemView {
 
   /* ---- 미리보기 ---- */
   updatePreview() {
-    this.previewEl.setText(buildBlock(this.dateStr, this.items, this.blockers, false, this.s.blockerDefault));
+    this.previewEl.setText(buildBlock(this.dateStr, this.items, this.blockers, this.s.blockerDefault, s => this.statusTag(s)));
   }
 
   /* ---- Slack 복사 ---- */
   async copySlackFromEditor() {
     const skipDone = this.skipDoneEl.checked;
-    const used = this.items.filter(it => !(skipDone && it.check === 'x'));
+    const used = this.items.filter(it => !(skipDone && this.isDone(it)));
+    const dispFor = (s) => { const d = this.statusInline(s); return d ? d + ' ' : ''; };
     const bl = this.blockers.map(x => ({ depth: 0, text: x.text })).filter(x => x.text.trim());
-    const str = buildSlack(used, bl.length ? bl : [{ depth: 0, text: this.s.blockerDefault }], this.s.blockerDefault);
+    const str = buildSlack(used, bl.length ? bl : [{ depth: 0, text: this.s.blockerDefault }], this.s.blockerDefault, dispFor);
     await navigator.clipboard.writeText(str);
     new Notice('내용 복사됨 (Slack 형식)');
   }
@@ -427,6 +511,7 @@ class WorkLogView extends ItemView {
     this.editBanner.hide();
     this.dupWarnEl.setText('');
     if (this.saveStatusEl) this.saveStatusEl.setText('');
+    this.syncStatusChrome();
     const info = this.targetInfo(this.dateStr);
     this.targetPathEl.setText(`${this.s.basePath}/${info.dir}/${info.file}`);
 
@@ -445,16 +530,16 @@ class WorkLogView extends ItemView {
 
     this.items = [];
     if (sourceText) {
-      const blocks = parseBlocks(sourceText);
+      const blocks = this.parse(sourceText);
       if (blocks.length > 0) {
-        this.items = blocks[0].todo.map(it => ({ depth: it.depth, check: it.check, text: it.text }));
+        this.items = blocks[0].todo.map(it => ({ depth: it.depth, status: it.status, text: it.text }));
         sourceLabel += ` · ${blocks[0].date} 에서`;
       }
     }
     this.carrySourceEl.setText(sourceLabel);
     this.blockers = [{ text: this.s.blockerDefault }];
 
-    this.listBlocks = sourceText ? parseBlocks(sourceText) : [];
+    this.listBlocks = sourceText ? this.parse(sourceText) : [];
     this.listFileEl.setText(this.listBlocks.length ? listLabel : '기록 없음');
     this.renderSidebar();
     this.checkDuplicate(text);
@@ -469,7 +554,7 @@ class WorkLogView extends ItemView {
     if (!this.listBlocks.length) { box.createDiv({ cls: 'wl-empty', text: '기록 없음' }); return; }
     this.listBlocks.forEach((b, i) => {
       const total = b.todo.length;
-      const done = b.todo.filter(it => it.check === 'x').length;
+      const done = b.todo.filter(it => this.isDone(it)).length;
       const sel = b.date === this.selectedDate;
       const el = box.createDiv('wl-date-item' + (sel ? ' sel' : ''));
       el.createDiv({ cls: 'd', text: b.date });
@@ -486,7 +571,7 @@ class WorkLogView extends ItemView {
     this.selectedDate = b.date;
     this.dateStr = slashToInput(b.date);
     this.dateInput.value = this.dateStr;
-    this.items = b.todo.map(it => ({ depth: it.depth, check: it.check, text: it.text }));
+    this.items = b.todo.map(it => ({ depth: it.depth, status: it.status, text: it.text }));
     const bl = b.blocker.map(x => x.text).filter(Boolean);
     this.blockers = bl.length ? bl.map(t => ({ text: t })) : [{ text: this.s.blockerDefault }];
 
@@ -507,7 +592,7 @@ class WorkLogView extends ItemView {
 
   checkDuplicate(text) {
     const date = fmtSlash(parseDateInput(this.dateStr));
-    const dup = text && parseBlocks(text).some((b, i) => i === 0 && b.date === date);
+    const dup = text && this.parse(text).some((b, i) => i === 0 && b.date === date);
     if (dup) {
       this.dupWarnEl.setText(`최상단 ${date} 블록이 있어 "오늘 대체" 시 갱신됩니다.`);
       this.appendBtn.setText('오늘 대체');
@@ -543,18 +628,18 @@ class WorkLogView extends ItemView {
     const dateStr = this.dateStr;
     const info = this.targetInfo(dateStr);
     const date = fmtSlash(parseDateInput(dateStr));
-    const block = buildBlock(dateStr, this.items, this.blockers, false, this.s.blockerDefault);
+    const block = buildBlock(dateStr, this.items, this.blockers, this.s.blockerDefault, s => this.statusTag(s));
     this._savePromise = (async () => {
       try {
         let existing = await this.readFile(info);
         if (existing === null) existing = '';
-        const existed = parseBlocks(existing).some(b => b.date === date);
+        const existed = this.parse(existing).some(b => b.date === date);
         const newText = writeBlockInto(existing, date, block);
         await this.writeFile(info, newText);
 
         // 저장 동안 다른 날짜로 이동했다면 화면은 건드리지 않는다(파일만 기록).
         if (this.dateStr === dateStr) {
-          this.listBlocks = parseBlocks(newText);
+          this.listBlocks = this.parse(newText);
           this.selectedDate = date;
           this.editMode = true;
           this.listFileEl.setText(this.listBlocks.length ? info.file : '기록 없음');
@@ -654,6 +739,48 @@ class WorkLogSettingTab extends PluginSettingTab {
       .setDesc('블로커가 비었을 때 기록되는 문자 (없음 의미).')
       .addText(t => t.setValue(this.plugin.settings.blockerDefault).onChange(async (v) => {
         this.plugin.settings.blockerDefault = v.trim() || '🫥'; await this.plugin.saveSettings();
+      }));
+
+    containerEl.createEl('h4', { text: '말머리 (상태)' });
+
+    new Setting(containerEl)
+      .setName('말머리 표기')
+      .setDesc('할일 항목의 상태 말머리를 텍스트/이모지로 표시하거나 사용하지 않습니다.')
+      .addDropdown(d => d
+        .addOption('text', '텍스트 ([대기])')
+        .addOption('emoji', '이모지 (⏳)')
+        .addOption('none', '사용 안 함')
+        .setValue(this.plugin.settings.statusMode)
+        .onChange(async (v) => {
+          this.plugin.settings.statusMode = v;
+          await this.plugin.saveSettings();
+          this.plugin.refreshViews();
+        }));
+
+    new Setting(containerEl)
+      .setName('말머리 목록')
+      .setDesc('한 줄에 하나씩 "라벨,이모지". 순서대로 드롭다운에 표시되며 맨 아래 항목이 완료(done) 상태입니다.')
+      .addTextArea(t => {
+        t.setValue(this.plugin.settings.statuses.map(s => `${s.label},${s.emoji}`).join('\n'));
+        t.inputEl.rows = 6;
+        t.inputEl.style.width = '100%';
+        // 타이핑 중 부분 입력이 뷰/디스크에 반영되지 않도록 포커스를 잃을 때만 커밋한다.
+        t.inputEl.addEventListener('blur', async () => {
+          const parsed = parseStatuses(t.inputEl.value);
+          if (!parsed.length) return; // 비면 무시(최소 1개 유지)
+          this.plugin.settings.statuses = parsed;
+          await this.plugin.saveSettings();
+          this.plugin.refreshViews();
+        });
+      });
+
+    new Setting(containerEl)
+      .addButton(b => b.setButtonText('말머리 기본값으로 초기화').onClick(async () => {
+        this.plugin.settings.statuses = DEFAULT_STATUSES.map(s => ({ ...s }));
+        this.plugin.settings.statusMode = 'text';
+        await this.plugin.saveSettings();
+        this.display();
+        this.plugin.refreshViews();
       }));
   }
 }

@@ -106,14 +106,13 @@
   cursor: pointer; padding: 2px 5px; border-radius: 5px; line-height: 1; font-size: 14px;
 }
 .wl-iconbtn:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
-.wl-check {
-  width: 44px; flex: none; text-align: center; cursor: pointer;
-  font-family: var(--font-monospace); background: transparent; border: none;
-  font-size: var(--font-ui-smaller);
+.wl-status {
+  flex: none; cursor: pointer; max-width: 96px;
+  background: var(--background-primary); color: var(--text-normal);
+  border: 1px solid var(--background-modifier-border); border-radius: 6px;
+  padding: 2px 6px; font-size: var(--font-ui-smaller);
 }
-.wl-check.x { color: var(--text-success, var(--text-accent)); }
-.wl-check.empty { color: var(--text-muted); }
-.wl-check.none { color: var(--text-faint); }
+.wl-item.done .wl-status { color: var(--text-muted); }
 .wl-text {
   flex: 1; background: transparent; border: none; outline: none;
   color: var(--text-normal); font-size: var(--font-ui-small); padding: 3px 0;

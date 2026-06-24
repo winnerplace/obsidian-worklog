@@ -1,9 +1,9 @@
 {
   "id": "worklog",
   "name": "WorkLog",
-  "version": "26.6.1",
+  "version": "26.6.2",
   "minAppVersion": "1.0.0",
-  "description": "분기별 업무 진행사항 기록 도구. 이전 항목 carry, 자동 저장, 분기 자동 롤오버, 지난 기록 편집, Slack 형식 복사.",
+  "description": "분기별 업무 진행사항 기록 도구. 말머리(상태) 드롭다운, 이전 항목 carry, 자동 저장, 분기 자동 롤오버, 지난 기록 편집, Slack 형식 복사.",
   "author": "jaden.oh",
   "isDesktopOnly": false
 }
