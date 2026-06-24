@@ -11,7 +11,7 @@
 
 ## 기능
 
-- **말머리(상태)** — 항목마다 상태를 드롭다운으로 지정한다(기본: 대기·진행중·코드리뷰·QA·배포예정·완료). 텍스트(`[진행중]`)·이모지(🚧)·사용 안 함 중 선택하며, 목록은 설정에서 커스텀할 수 있다. 파일에는 항상 텍스트 `[라벨]`로 저장하고 화면에서만 이모지로 보여준다.
+- **말머리(상태)** — 항목마다 상태를 드롭다운으로 지정한다(기본: 대기·진행중·코드리뷰·QA·배포예정·완료). 표기는 `이모지 & 텍스트`(⏳ 대기)·`이모지`(⏳)·`텍스트`(`[대기]`) 중 선택하며 편집기와 Slack 복사를 각각 설정한다. 목록은 설정의 행 편집기에서 커스텀한다. 파일에는 항상 텍스트 `[라벨]`로 저장하고 화면에서만 표기 모드를 적용한다.
 - **자동 저장** — 항목/블로커를 편집하면 디바운스로 자동 저장된다(입력 포커스 유지). 저장하면 해당 날짜 기록으로 이동한다.
 - **이전 항목 carry** — 대상 분기 파일 최신 날짜 블록의 할일을 들여쓰기·상태 그대로 불러온다.
 - **완료 항목 숨기기** — 편집기에서 완료 상태 항목을 숨긴다(보기 전용, 파일은 그대로 저장).
@@ -48,21 +48,21 @@
 
 ### 수동 설치
 
-1. [Releases](https://github.com/ohilseung/obsidian-worklog/releases)에서 `main.js`, `manifest.json`, `styles.css`를 받는다(또는 repo를 clone).
+1. [Releases](https://github.com/winnerplace/obsidian-worklog/releases)에서 `main.js`, `manifest.json`, `styles.css`를 받는다(또는 repo를 clone).
 2. Vault의 `<VaultRoot>/.obsidian/plugins/worklog/` 폴더에 세 파일을 넣는다.
 3. Obsidian → 설정 → 커뮤니티 플러그인 → "설치된 플러그인" 새로고침 → **WorkLog** 활성화.
 
 clone으로 바로 설치:
 
 ```bash
-git clone https://github.com/ohilseung/obsidian-worklog.git \
+git clone https://github.com/winnerplace/obsidian-worklog.git \
   "<VaultRoot>/.obsidian/plugins/worklog"
 ```
 
 ### BRAT (베타 설치)
 
 1. [BRAT](https://github.com/TfTHacker/obsidian42-brat) 플러그인을 설치한다.
-2. "Add beta plugin"에 `ohilseung/obsidian-worklog`를 입력한다.
+2. "Add beta plugin"에 `winnerplace/obsidian-worklog`를 입력한다.
 
 ## 설정
 
@@ -73,8 +73,9 @@ git clone https://github.com/ohilseung/obsidian-worklog.git \
 | 기록 폴더 경로 | `2_Areas/업무관리/업무기록` | Vault 기준 상대 경로. 이 아래 `{년}/` 폴더에 분기 파일이 생성된다. |
 | 파일명 접두어 | `업무 진행사항 ` | 분기 파일명 앞부분. 예 → `업무 진행사항 26-2Q.md` |
 | 블로커 기본값 | `🫥` | 블로커가 비었을 때 기록되는 문자(없음 의미). |
-| 말머리 표기 | `텍스트` | 항목 상태 말머리를 `텍스트([대기])`·`이모지(⏳)`·`사용 안 함` 중에서 표시. |
-| 말머리 목록 | 대기·진행중·코드리뷰·QA·배포예정·완료 | 한 줄에 `라벨,이모지` 하나씩. 순서대로 드롭다운에 표시되며 맨 아래 항목이 완료(done) 상태. |
+| 말머리 표기 방식 | `이모지 & 텍스트` | 편집기 말머리 표시: `이모지&텍스트(⏳ 대기)`·`이모지(⏳)`·`텍스트([대기])`. |
+| Slack 복사 표기 방식 | `이모지 & 텍스트` | Slack 복사 시 말머리 표시 방식(편집기와 별도). |
+| 말머리 목록 | 대기·진행중·코드리뷰·QA·배포예정·완료 | 행 편집기에서 텍스트·이모지를 편집하고 `⠿` 드래그로 정렬. `+ 추가`로 행 추가, 맨 아래 항목이 완료(done) 상태. |
 
 ## 사용
 

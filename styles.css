@@ -107,12 +107,24 @@
 }
 .wl-iconbtn:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
 .wl-status {
-  flex: none; cursor: pointer; max-width: 96px;
+  flex: none; cursor: pointer; max-width: 120px;
   background: var(--background-primary); color: var(--text-normal);
   border: 1px solid var(--background-modifier-border); border-radius: 6px;
   padding: 2px 6px; font-size: var(--font-ui-smaller);
 }
 .wl-item.done .wl-status { color: var(--text-muted); }
+
+/* 설정: 말머리 행 편집기 */
+.wl-status-editor { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 4px; }
+.wl-se-row { display: flex; align-items: center; gap: 8px; }
+.wl-se-row.dragover { outline: 1px solid var(--interactive-accent); border-radius: 6px; }
+.wl-se-row.dragging { opacity: .4; }
+.wl-se-head { color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.wl-se-handle { flex: none; width: 18px; text-align: center; cursor: grab; color: var(--text-faint); }
+input.wl-se-label { flex: 1; min-width: 0; }
+input.wl-se-emoji { flex: none; width: 64px; text-align: center; }
+.wl-se-del { flex: none; }
+.wl-se-head .wl-se-del { width: 24px; }
 .wl-text {
   flex: 1; background: transparent; border: none; outline: none;
   color: var(--text-normal); font-size: var(--font-ui-small); padding: 3px 0;

@@ -17,30 +17,18 @@ const DEFAULT_SETTINGS = {
   basePath: '2_Areas/업무관리/업무기록',
   filePrefix: '업무 진행사항 ',
   blockerDefault: '🫥',
-  statusMode: 'text', // 'text' | 'emoji' | 'none'
+  statusDisplayMode: 'both', // 편집기 말머리 표기: 'both' | 'emoji' | 'text'
+  statusSlackMode: 'both',   // Slack 복사 말머리 표기: 'both' | 'emoji' | 'text'
   statuses: DEFAULT_STATUSES,
 };
+
+const STATUS_MODES = ['both', 'emoji', 'text'];
 
 /* ===================== 순수 로직 (HTML 버전 이식) ===================== */
 const INDENT_UNIT = '    ';
 const DATE_RE = /^(\d{4})\/(\d{2})\/(\d{2})\s*$/;
 const ITEM_RE = /^([ \t]*)-\s+(?:\[([^\]]*)\]\s+)?(.*)$/;
 
-function parseStatuses(text) {
-  const out = [];
-  const seen = new Set();
-  for (const line of text.split('\n')) {
-    const l = line.trim();
-    if (!l) continue;
-    const i = l.indexOf(',');
-    const label = (i < 0 ? l : l.slice(0, i)).trim();
-    const emoji = (i < 0 ? '' : l.slice(i + 1)).trim();
-    if (!label || seen.has(label)) continue;
-    seen.add(label);
-    out.push({ label, emoji });
-  }
-  return out;
-}
 const TODO_HEADER_RE = /^\s*1\.\s*오늘의 할일\s*$/;
 const BLOCKER_HEADER_RE = /^\s*2\.\s*블로커\s*$/;
 
@@ -146,11 +134,19 @@ function writeBlockInto(existing, date, block) {
 /* ===================== 플러그인 ===================== */
 module.exports = class WorkLogPlugin extends Plugin {
   async onload() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const saved = (await this.loadData()) || {};
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
     if (!Array.isArray(this.settings.statuses) || this.settings.statuses.length === 0) {
       this.settings.statuses = DEFAULT_STATUSES.map(s => ({ ...s }));
     }
-    if (!['text', 'emoji', 'none'].includes(this.settings.statusMode)) this.settings.statusMode = 'text';
+    // 구버전 statusMode(text/emoji/none) → 신규 표기 모드 마이그레이션 (기본값이 덮기 전에 raw로 판별)
+    if (saved.statusDisplayMode === undefined && saved.statusMode !== undefined) {
+      const old = saved.statusMode;
+      this.settings.statusDisplayMode = (old === 'emoji' || old === 'text') ? old : 'both';
+    }
+    if (!STATUS_MODES.includes(this.settings.statusDisplayMode)) this.settings.statusDisplayMode = 'both';
+    if (!STATUS_MODES.includes(this.settings.statusSlackMode)) this.settings.statusSlackMode = 'both';
+    delete this.settings.statusMode;
     this.registerView(VIEW_TYPE, (leaf) => new WorkLogView(leaf, this));
     this.addRibbonIcon('list-checks', 'WorkLog 열기', () => this.activateView());
     this.addCommand({ id: 'open-worklog', name: 'WorkLog 열기', callback: () => this.activateView() });
@@ -198,26 +194,35 @@ class WorkLogView extends ItemView {
   get s() { return this.plugin.settings; }
 
   /* ---- 말머리(상태) ---- */
-  get statuses() { return Array.isArray(this.s.statuses) ? this.s.statuses : []; }
-  get statusOn() { return this.s.statusMode !== 'none'; }
+  // 라벨 비었거나 중복인 항목은 제외(설정 행 편집기는 원본을 따로 다룬다).
+  get statuses() {
+    const seen = new Set(), out = [];
+    for (const s of (Array.isArray(this.s.statuses) ? this.s.statuses : [])) {
+      if (!s || !s.label || seen.has(s.label)) continue;
+      seen.add(s.label); out.push(s);
+    }
+    return out;
+  }
   // 완료(done) = 목록의 마지막 상태. 커스텀 세트에서도 터미널 상태를 따른다.
-  get doneLabel() { return this.statuses.length ? this.statuses[this.statuses.length - 1].label : null; }
-  isDone(it) { return this.statusOn && !!it.status && it.status === this.doneLabel; }
+  get doneLabel() { const ss = this.statuses; return ss.length ? ss[ss.length - 1].label : null; }
+  isDone(it) { return !!it.status && it.status === this.doneLabel; }
   emojiOf(label) { const s = this.statuses.find(x => x.label === label); return s ? s.emoji : ''; }
   get knownLabels() { return new Set(this.statuses.map(s => s.label)); }
   parse(text) { return parseBlocks(text, this.knownLabels, this.doneLabel); }
-  // 파일 저장용 말머리(항상 텍스트 [라벨], 사용 안 함이면 '').
-  statusTag(status) { return this.statusOn && status ? `[${status}] ` : ''; }
-  // 화면/Slack 표시용 말머리(이모지 또는 [라벨]).
-  statusInline(status) {
-    if (!this.statusOn || !status) return '';
-    return this.s.statusMode === 'emoji' ? (this.emojiOf(status) || status) : `[${status}]`;
+  // 파일 저장용 말머리: 항상 텍스트 [라벨] (canonical).
+  statusTag(status) { return status ? `[${status}] ` : ''; }
+  // 표기 모드(both/emoji/text)에 따른 화면 표시 문자열.
+  fmtStatus(status, mode) {
+    if (!status) return '';
+    const e = this.emojiOf(status);
+    if (mode === 'emoji') return e || status;
+    if (mode === 'text') return `[${status}]`;
+    return e ? `${e} ${status}` : status; // both
   }
-  defaultStatus() { return this.statusOn && this.statuses.length ? this.statuses[0].label : null; }
-  syncStatusChrome() {
-    if (this.filterFieldEl) this.filterFieldEl.style.display = this.statusOn ? '' : 'none';
-  }
-  rerenderAll() { this.syncStatusChrome(); this.renderItems(); this.renderBlockers(); this.renderSidebar(); }
+  statusInline(status) { return this.fmtStatus(status, this.s.statusDisplayMode); }
+  slackInline(status) { return this.fmtStatus(status, this.s.statusSlackMode); }
+  defaultStatus() { const ss = this.statuses; return ss.length ? ss[0].label : null; }
+  rerenderAll() { this.renderItems(); this.renderBlockers(); this.renderSidebar(); }
 
   /* ---- 경로/파일 ---- */
   quarterFileName(year, q) { return `${this.s.filePrefix}${year % 100}-${q}Q.md`; }
@@ -283,9 +288,9 @@ class WorkLogView extends ItemView {
     this.targetBadgeEl = pr.createSpan();
     this.carrySourceEl = pathField.createSpan({ cls: 'wl-path' });
 
-    this.filterFieldEl = cfg.createDiv('wl-field');
-    this.filterFieldEl.createEl('label', { text: '필터' });
-    const fl = this.filterFieldEl.createEl('label', { cls: 'wl-row' });
+    const filterField = cfg.createDiv('wl-field');
+    filterField.createEl('label', { text: '필터' });
+    const fl = filterField.createEl('label', { cls: 'wl-row' });
     this.skipDoneEl = fl.createEl('input', { attr: { type: 'checkbox' } });
     this.skipDoneEl.onchange = () => this.renderItems();
     fl.createSpan({ text: '완료 항목 숨기기' });
@@ -401,13 +406,12 @@ class WorkLogView extends ItemView {
       inc.setAttr('title', '들여쓰기');
       inc.onclick = () => { it.depth = Math.min(it.depth + 1, 6); this.renderItems(); this.scheduleSave(); };
 
-      if (this.statusOn) {
+      {
         const sel = row.createEl('select', { cls: 'wl-status' });
         sel.createEl('option', { text: '—', value: '' });
         let known = false;
         for (const st of this.statuses) {
-          const label = this.s.statusMode === 'emoji' ? (st.emoji || st.label) : st.label;
-          const opt = sel.createEl('option', { text: label, value: st.label });
+          const opt = sel.createEl('option', { text: this.statusInline(st.label), value: st.label });
           opt.setAttr('title', st.label);
           if (st.label === it.status) known = true;
         }
@@ -497,7 +501,7 @@ class WorkLogView extends ItemView {
   async copySlackFromEditor() {
     const skipDone = this.skipDoneEl.checked;
     const used = this.items.filter(it => !(skipDone && this.isDone(it)));
-    const dispFor = (s) => { const d = this.statusInline(s); return d ? d + ' ' : ''; };
+    const dispFor = (s) => { const d = this.slackInline(s); return d ? d + ' ' : ''; };
     const bl = this.blockers.map(x => ({ depth: 0, text: x.text })).filter(x => x.text.trim());
     const str = buildSlack(used, bl.length ? bl : [{ depth: 0, text: this.s.blockerDefault }], this.s.blockerDefault, dispFor);
     await navigator.clipboard.writeText(str);
@@ -511,7 +515,6 @@ class WorkLogView extends ItemView {
     this.editBanner.hide();
     this.dupWarnEl.setText('');
     if (this.saveStatusEl) this.saveStatusEl.setText('');
-    this.syncStatusChrome();
     const info = this.targetInfo(this.dateStr);
     this.targetPathEl.setText(`${this.s.basePath}/${info.dir}/${info.file}`);
 
@@ -743,44 +746,98 @@ class WorkLogSettingTab extends PluginSettingTab {
 
     containerEl.createEl('h4', { text: '말머리 (상태)' });
 
+    const modeOptions = d => d
+      .addOption('both', '이모지 & 텍스트 (⏳ 대기)')
+      .addOption('emoji', '이모지 (⏳)')
+      .addOption('text', '텍스트 ([대기])');
+
     new Setting(containerEl)
-      .setName('말머리 표기')
-      .setDesc('할일 항목의 상태 말머리를 텍스트/이모지로 표시하거나 사용하지 않습니다.')
-      .addDropdown(d => d
-        .addOption('text', '텍스트 ([대기])')
-        .addOption('emoji', '이모지 (⏳)')
-        .addOption('none', '사용 안 함')
-        .setValue(this.plugin.settings.statusMode)
+      .setName('말머리 표기 방식')
+      .setDesc('편집기에서 항목 말머리를 어떻게 표시할지.')
+      .addDropdown(d => modeOptions(d)
+        .setValue(this.plugin.settings.statusDisplayMode)
         .onChange(async (v) => {
-          this.plugin.settings.statusMode = v;
+          this.plugin.settings.statusDisplayMode = v;
           await this.plugin.saveSettings();
           this.plugin.refreshViews();
         }));
 
     new Setting(containerEl)
-      .setName('말머리 목록')
-      .setDesc('한 줄에 하나씩 "라벨,이모지". 순서대로 드롭다운에 표시되며 맨 아래 항목이 완료(done) 상태입니다.')
-      .addTextArea(t => {
-        t.setValue(this.plugin.settings.statuses.map(s => `${s.label},${s.emoji}`).join('\n'));
-        t.inputEl.rows = 6;
-        t.inputEl.style.width = '100%';
-        // 타이핑 중 부분 입력이 뷰/디스크에 반영되지 않도록 포커스를 잃을 때만 커밋한다.
-        t.inputEl.addEventListener('blur', async () => {
-          const parsed = parseStatuses(t.inputEl.value);
-          if (!parsed.length) return; // 비면 무시(최소 1개 유지)
-          this.plugin.settings.statuses = parsed;
+      .setName('Slack 복사 표기 방식')
+      .setDesc('Slack 복사 시 말머리를 어떻게 표시할지.')
+      .addDropdown(d => modeOptions(d)
+        .setValue(this.plugin.settings.statusSlackMode)
+        .onChange(async (v) => {
+          this.plugin.settings.statusSlackMode = v;
           await this.plugin.saveSettings();
-          this.plugin.refreshViews();
-        });
-      });
+        }));
+
+    new Setting(containerEl)
+      .setName('말머리 목록')
+      .setDesc('순서대로 드롭다운에 표시되며 맨 아래 항목이 완료(done) 상태입니다. ⠿ 드래그로 정렬.');
+    this.renderStatusEditor(containerEl);
 
     new Setting(containerEl)
       .addButton(b => b.setButtonText('말머리 기본값으로 초기화').onClick(async () => {
         this.plugin.settings.statuses = DEFAULT_STATUSES.map(s => ({ ...s }));
-        this.plugin.settings.statusMode = 'text';
+        this.plugin.settings.statusDisplayMode = 'both';
+        this.plugin.settings.statusSlackMode = 'both';
         await this.plugin.saveSettings();
         this.display();
         this.plugin.refreshViews();
       }));
+  }
+
+  async commitStatuses({ rerender = false } = {}) {
+    await this.plugin.saveSettings();
+    if (rerender) this.display();
+    this.plugin.refreshViews();
+  }
+
+  renderStatusEditor(containerEl) {
+    const statuses = this.plugin.settings.statuses;
+    const list = containerEl.createDiv('wl-status-editor');
+
+    const head = list.createDiv('wl-se-row wl-se-head');
+    head.createSpan({ cls: 'wl-se-handle' });
+    head.createSpan({ cls: 'wl-se-label', text: '텍스트' });
+    head.createSpan({ cls: 'wl-se-emoji', text: '이모지' });
+    head.createSpan({ cls: 'wl-se-del' });
+
+    statuses.forEach((st, i) => {
+      const row = list.createDiv('wl-se-row');
+      row.draggable = true;
+      row.addEventListener('dragstart', (e) => { this._dragFrom = i; e.dataTransfer.effectAllowed = 'move'; row.addClass('dragging'); });
+      row.addEventListener('dragend', () => { this._dragFrom = null; row.removeClass('dragging'); list.findAll('.dragover').forEach(el => el.removeClass('dragover')); });
+      row.addEventListener('dragover', (e) => { e.preventDefault(); row.addClass('dragover'); });
+      row.addEventListener('dragleave', () => row.removeClass('dragover'));
+      row.addEventListener('drop', async (e) => {
+        e.preventDefault(); row.removeClass('dragover');
+        const from = this._dragFrom;
+        if (from == null || from === i) return;
+        const to = from < i ? i - 1 : i; // 앞 요소 제거로 뒤 인덱스가 한 칸 당겨짐
+        const [moved] = statuses.splice(from, 1);
+        statuses.splice(to, 0, moved);
+        await this.commitStatuses({ rerender: true });
+      });
+
+      const handle = row.createSpan({ cls: 'wl-se-handle', text: '⠿' });
+      handle.setAttr('title', '드래그하여 순서 변경');
+
+      const labelInput = row.createEl('input', { cls: 'wl-se-label', attr: { type: 'text', placeholder: '라벨' } });
+      labelInput.value = st.label;
+      labelInput.addEventListener('blur', () => { st.label = labelInput.value.trim(); this.commitStatuses(); });
+
+      const emojiInput = row.createEl('input', { cls: 'wl-se-emoji', attr: { type: 'text', placeholder: '😀' } });
+      emojiInput.value = st.emoji;
+      emojiInput.addEventListener('blur', () => { st.emoji = emojiInput.value.trim(); this.commitStatuses(); });
+
+      const del = row.createEl('button', { cls: 'wl-se-del wl-iconbtn', text: '✕' });
+      del.setAttr('title', '삭제');
+      del.onclick = async () => { statuses.splice(i, 1); await this.commitStatuses({ rerender: true }); };
+    });
+
+    const addBtn = list.createEl('button', { cls: 'wl-add', text: '+ 추가' });
+    addBtn.onclick = async () => { statuses.push({ label: '', emoji: '' }); await this.commitStatuses({ rerender: true }); };
   }
 }
