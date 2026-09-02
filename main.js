@@ -1,6 +1,6 @@
 'use strict';
 
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, normalizePath, TFile, TFolder } = require('obsidian');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, normalizePath, setIcon, TFile, TFolder } = require('obsidian');
 
 const VIEW_TYPE = 'worklog-view';
 
@@ -23,6 +23,13 @@ const DEFAULT_SETTINGS = {
 };
 
 const STATUS_MODES = ['both', 'emoji', 'text'];
+const WEEKDAYS = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
+const STATUS_COLORS = 5;
+
+function icon(el, name, fallback) {
+  setIcon(el, name);
+  if (!el.firstElementChild) el.setText(fallback);
+}
 
 /* ===================== 순수 로직 (HTML 버전 이식) ===================== */
 const INDENT_UNIT = '    ';
@@ -179,6 +186,8 @@ class WorkLogView extends ItemView {
     this.selectedDate = null;
     this.editMode = false;
     this.dragSrcIdx = null;
+    this._dropPos = null;
+    this.skipDone = false;
     this.dateStr = todayStr();
     this._saveTimer = null;
     this._dirty = false;
@@ -270,63 +279,78 @@ class WorkLogView extends ItemView {
     root.empty();
     root.addClass('worklog-root');
 
-    // 설정 바
-    const cfg = root.createDiv('wl-config');
-    const dateField = cfg.createDiv('wl-field');
-    dateField.createEl('label', { text: '날짜 선택' });
-    const dr = dateField.createDiv('wl-row');
-    this.dateInput = dr.createEl('input', { cls: 'wl-date', attr: { type: 'date' } });
+    const bar = root.createDiv('wl-topbar');
+    this.barEl = bar;
+
+    const nav = bar.createDiv('wl-datenav');
+    const prev = nav.createEl('button', { cls: 'wl-iconbtn' });
+    icon(prev, 'chevron-left', '‹');
+    prev.setAttr('aria-label', '이전 날짜');
+    prev.onclick = () => this.gotoDate(this.shiftedDate(-1));
+    this.dateInput = nav.createEl('input', { cls: 'wl-date', attr: { type: 'date' } });
     this.dateInput.value = this.dateStr;
-    this.dateInput.onchange = async () => { await this.flushSave(); this.dateStr = this.dateInput.value; this.refreshTarget(); };
-    const todayBtn = dr.createEl('button', { text: '오늘' });
+    this.dateInput.onchange = () => this.gotoDate(this.dateInput.value);
+    const next = nav.createEl('button', { cls: 'wl-iconbtn' });
+    icon(next, 'chevron-right', '›');
+    next.setAttr('aria-label', '다음 날짜');
+    next.onclick = () => this.gotoDate(this.shiftedDate(1));
+
+    this.weekdayEl = bar.createSpan({ cls: 'wl-weekday' });
+    const todayBtn = bar.createEl('button', { cls: 'wl-chipbtn', text: '오늘' });
     todayBtn.onclick = () => this.goToday();
 
-    const pathField = cfg.createDiv('wl-field wl-grow');
-    pathField.createEl('label', { text: '현재 파일 경로' });
-    const pr = pathField.createDiv('wl-row');
-    this.targetPathEl = pr.createSpan({ cls: 'wl-path', text: '—' });
-    this.targetBadgeEl = pr.createSpan();
-    this.carrySourceEl = pathField.createSpan({ cls: 'wl-path' });
+    bar.createDiv('wl-sep');
 
-    const filterField = cfg.createDiv('wl-field');
-    filterField.createEl('label', { text: '필터' });
-    const fl = filterField.createEl('label', { cls: 'wl-row' });
-    this.skipDoneEl = fl.createEl('input', { attr: { type: 'checkbox' } });
-    this.skipDoneEl.onchange = () => this.renderItems();
-    fl.createSpan({ text: '완료 항목 숨기기' });
-    fl.setAttr('title', '편집기에서 완료 상태 항목을 숨깁니다. 파일에는 그대로 저장됩니다(보기 전용).');
+    const fileWrap = bar.createDiv('wl-filewrap');
+    icon(fileWrap.createSpan({ cls: 'wl-fileicon' }), 'file-text', '');
+    this.targetPathEl = fileWrap.createSpan({ cls: 'wl-filename', text: '—' });
+    this.targetBadgeEl = fileWrap.createSpan({ cls: 'wl-badgewrap' });
 
-    const reloadBtn = cfg.createEl('button', { text: '↻ 다시 불러오기' });
+    bar.createDiv('wl-spacer');
+
+    this.backTodayBtn = bar.createEl('button', { cls: 'wl-chipbtn wl-backtoday', text: '오늘로 돌아가기' });
+    this.backTodayBtn.onclick = () => this.goToday();
+    this.backTodayBtn.hide();
+
+    this.skipDoneBtn = bar.createEl('button', { cls: 'wl-toggle' });
+    icon(this.skipDoneBtn.createSpan({ cls: 'wl-toggle-icon' }), 'eye-off', '');
+    this.skipDoneBtn.createSpan({ cls: 'wl-toggle-label', text: '완료 숨기기' });
+    this.skipDoneBtn.setAttr('title', '편집기에서 완료 상태 항목을 숨깁니다. 파일에는 그대로 저장됩니다(보기 전용).');
+    this.skipDoneBtn.setAttr('aria-pressed', 'false');
+    this.skipDoneBtn.onclick = () => {
+      this.skipDone = !this.skipDone;
+      this.skipDoneBtn.toggleClass('on', this.skipDone);
+      this.skipDoneBtn.setAttr('aria-pressed', String(this.skipDone));
+      this.renderItems();
+    };
+
+    const reloadBtn = bar.createEl('button', { cls: 'wl-iconbtn wl-bordered' });
+    icon(reloadBtn, 'refresh-cw', '↻');
+    reloadBtn.setAttr('aria-label', '다시 불러오기');
     reloadBtn.onclick = async () => { await this.flushSave(); this.refreshTarget(); };
 
     // 본문 2단
     const body = root.createDiv('wl-body');
 
-    // 사이드바
     const side = body.createDiv('wl-sidebar');
     const sh = side.createDiv('wl-side-head');
-    sh.createDiv({ cls: 'wl-side-title', text: '📅 지난 기록' });
+    sh.createDiv({ cls: 'wl-side-title', text: '지난 기록' });
     this.listFileEl = sh.createDiv({ cls: 'wl-list-file', text: '—' });
     this.dateListEl = side.createDiv('wl-datelist');
 
-    // 상세
     const detail = body.createDiv('wl-detail');
     const scroll = detail.createDiv('wl-scroll');
 
-    // 편집 배너
-    this.editBanner = scroll.createDiv('wl-edit-banner');
-    this.editBanner.hide();
-    this.editBannerText = this.editBanner.createSpan({ text: '기존 기록 편집 중' });
-    const exitBtn = this.editBanner.createEl('button', { text: '+ 새 항목(오늘)' });
-    exitBtn.onclick = () => this.goToday();
-
-    // 섹션 1: 오늘의 할일
-    const c1 = scroll.createDiv('wl-card');
-    const h1 = c1.createDiv('wl-card-head');
-    const t1 = h1.createDiv('wl-card-title'); t1.createSpan({ cls: 'n', text: '1.' }); t1.appendText(' 오늘의 할일');
-    this.itemsEl = c1.createDiv('wl-card-body');
-    const add1 = c1.createDiv('wl-card-body');
-    const addItemBtn = add1.createEl('button', { cls: 'wl-add', text: '+ 항목 추가' });
+    const s1 = scroll.createDiv('wl-section');
+    const h1 = s1.createDiv('wl-sec-head');
+    h1.createDiv({ cls: 'wl-sec-title', text: '오늘의 할일' });
+    this.itemCountEl = h1.createSpan({ cls: 'wl-sec-count' });
+    this.carrySourceEl = s1.createDiv('wl-carry');
+    this.itemsEl = s1.createDiv('wl-list');
+    const addItemBtn = s1.createEl('button', { cls: 'wl-addrow' });
+    icon(addItemBtn.createSpan({ cls: 'wl-addicon' }), 'plus', '+');
+    addItemBtn.createSpan({ text: '항목 추가' });
+    addItemBtn.createSpan({ cls: 'wl-kbd', text: 'Enter' });
     addItemBtn.onclick = () => {
       this.items.push({ depth: 0, status: this.defaultStatus(), text: '' });
       this._focusIdx = this.items.length - 1;
@@ -334,14 +358,16 @@ class WorkLogView extends ItemView {
       this.scheduleSave();
     };
 
-    // 섹션 2: 블로커
-    const c2 = scroll.createDiv('wl-card');
-    const h2 = c2.createDiv('wl-card-head');
-    const t2 = h2.createDiv('wl-card-title'); t2.createSpan({ cls: 'n', text: '2.' }); t2.appendText(' 블로커');
-    h2.createSpan({ cls: 'wl-path', text: '비우면 🫥 (없음)' });
-    this.blockersEl = c2.createDiv('wl-card-body');
-    const add2 = c2.createDiv('wl-card-body');
-    const addBlockerBtn = add2.createEl('button', { cls: 'wl-add', text: '+ 블로커 추가' });
+    scroll.createDiv('wl-divider');
+
+    const s2 = scroll.createDiv('wl-section');
+    const h2 = s2.createDiv('wl-sec-head');
+    h2.createDiv({ cls: 'wl-sec-title', text: '블로커' });
+    this.blockerHintEl = h2.createSpan({ cls: 'wl-sec-count' });
+    this.blockersEl = s2.createDiv('wl-list');
+    const addBlockerBtn = s2.createEl('button', { cls: 'wl-addrow' });
+    icon(addBlockerBtn.createSpan({ cls: 'wl-addicon' }), 'plus', '+');
+    addBlockerBtn.createSpan({ text: '블로커 추가' });
     addBlockerBtn.onclick = () => {
       this.blockers.push({ text: '' });
       this._focusBlockerIdx = this.blockers.length - 1;
@@ -349,33 +375,89 @@ class WorkLogView extends ItemView {
       this.scheduleSave();
     };
 
-    // 섹션 3: 미리보기
-    const c3 = scroll.createDiv('wl-card');
-    const h3 = c3.createDiv('wl-card-head');
-    h3.createDiv({ cls: 'wl-card-title', text: '미리보기' });
-    h3.createSpan({ cls: 'wl-path', text: 'Markdown' });
-    const pb = c3.createDiv('wl-card-body');
-    this.previewEl = pb.createEl('pre', { cls: 'wl-preview', text: '—' });
+    scroll.createDiv('wl-divider');
 
-    // 하단 액션
+    const prevWrap = scroll.createEl('details', { cls: 'wl-preview-wrap', attr: { open: '' } });
+    const sum = prevWrap.createEl('summary', { cls: 'wl-preview-sum' });
+    icon(sum.createSpan({ cls: 'wl-caret' }), 'chevron-right', '›');
+    sum.createSpan({ text: 'Markdown 미리보기' });
+    this.previewLinesEl = sum.createSpan({ cls: 'wl-kbd' });
+    this.previewEl = prevWrap.createEl('pre', { cls: 'wl-preview', text: '—' });
+
     const actions = detail.createDiv('wl-actions');
-    this.dupWarnEl = actions.createDiv('wl-dupwarn');
+    this.saveDotEl = actions.createSpan({ cls: 'wl-savedot' });
     this.saveStatusEl = actions.createSpan({ cls: 'wl-savestatus', text: '' });
     actions.createDiv('wl-spacer');
-    const copyBtn = actions.createEl('button', { text: '📋 내용 복사' });
+    const copyBtn = actions.createEl('button', { cls: 'wl-copybtn' });
+    icon(copyBtn.createSpan(), 'copy', '📋');
+    copyBtn.createSpan({ text: 'Slack 형식 복사' });
     copyBtn.onclick = () => this.copySlackFromEditor();
-    this.appendBtn = actions.createEl('button', { cls: 'mod-cta', text: '오늘 추가' });
-    this.appendBtn.onclick = () => this.manualSave();
+  }
+
+  shiftedDate(delta) {
+    const { y, m, d } = parseDateInput(this.dateStr);
+    const dt = new Date(y, m - 1, d);
+    dt.setDate(dt.getDate() + delta);
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+
+  async gotoDate(dateStr) {
+    if (!dateStr) return;
+    await this.flushSave();
+    this.dateStr = dateStr;
+    this.dateInput.value = dateStr;
+    this.selectedDate = null;
+    await this.refreshTarget();
+  }
+
+  setFileLabel(info) {
+    this.targetPathEl.setText(info.file);
+    this.targetPathEl.setAttr('title', `${this.s.basePath}/${info.dir}/${info.file}`);
+  }
+
+  setWeekday() {
+    const { y, m, d } = parseDateInput(this.dateStr);
+    this.weekdayEl.setText(WEEKDAYS[new Date(y, m - 1, d).getDay()]);
+  }
+
+  setCarry(text) {
+    this.carrySourceEl.empty();
+    if (!text) { this.carrySourceEl.hide(); return; }
+    this.carrySourceEl.show();
+    icon(this.carrySourceEl.createSpan({ cls: 'wl-carry-icon' }), 'arrow-up', '↑');
+    this.carrySourceEl.createSpan({ text });
+  }
+
+  setListLabel(file) {
+    const stem = file.replace(/\.md$/, '').replace(this.s.filePrefix, '').trim();
+    const n = this.listBlocks.length;
+    this.listFileEl.setText(n ? `${stem} · ${n}개 기록` : '기록 없음');
+  }
+
+  updateItemCount() {
+    const total = this.items.length;
+    const done = this.items.filter(it => this.isDone(it)).length;
+    this.itemCountEl.setText(total ? `${total}건 · 완료 ${done}` : '');
+  }
+
+  statusColorClass(status) {
+    if (!status) return '';
+    const ss = this.statuses;
+    const i = ss.findIndex(x => x.label === status);
+    if (i < 0) return '';
+    return i === ss.length - 1 ? 'wl-c-done' : 'wl-c-' + (i % STATUS_COLORS);
   }
 
   /* ---- 항목 렌더 ---- */
   renderItems() {
     const box = this.itemsEl;
     box.empty();
-    const skipDone = this.skipDoneEl.checked;
+    this._dropPos = null;
+    const skipDone = this.skipDone;
     const visible = this.items.filter(it => !(skipDone && this.isDone(it)));
+    this.updateItemCount();
     if (visible.length === 0) {
-      box.createDiv({ cls: 'wl-empty', text: '항목 없음. "+ 항목 추가"로 추가하세요.' });
+      box.createDiv({ cls: 'wl-empty', text: '항목 없음. "항목 추가"로 추가하세요.' });
       this.updatePreview();
       this._focusIdx = null;
       return;
@@ -386,45 +468,49 @@ class WorkLogView extends ItemView {
       const idx = this.items.indexOf(it);
       const done = this.isDone(it);
       const row = box.createDiv('wl-item' + (done ? ' done' : ''));
-      row.style.marginLeft = (it.depth * 22) + 'px';
 
-      // 드래그
+      row.dataset.idx = String(idx);
       row.draggable = true;
       row.addEventListener('dragstart', (e) => { this.dragSrcIdx = idx; e.dataTransfer.effectAllowed = 'move'; row.addClass('dragging'); });
-      row.addEventListener('dragend', () => { this.dragSrcIdx = null; row.removeClass('dragging'); box.findAll('.dragover').forEach(el => el.removeClass('dragover')); });
-      row.addEventListener('dragover', (e) => { e.preventDefault(); row.addClass('dragover'); });
-      row.addEventListener('dragleave', () => row.removeClass('dragover'));
-      row.addEventListener('drop', (e) => { e.preventDefault(); row.removeClass('dragover'); this.moveItem(this.dragSrcIdx, idx); });
+      row.addEventListener('dragend', () => { this.dragSrcIdx = null; row.removeClass('dragging'); this.setDropTarget(null); });
+      row.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        const r = row.getBoundingClientRect();
+        this.setDropTarget(idx + (e.clientY > r.top + r.height / 2 ? 1 : 0));
+      });
+      row.addEventListener('drop', (e) => { e.preventDefault(); this.moveItemTo(this.dragSrcIdx, this._dropPos); });
 
       const grip = row.createSpan({ cls: 'wl-grip', text: '⠿' });
       grip.setAttr('title', '드래그하여 순서 변경');
 
-      const dec = row.createEl('button', { cls: 'wl-iconbtn', text: '‹' });
-      dec.setAttr('title', '내어쓰기');
-      dec.onclick = () => { it.depth = Math.max(0, it.depth - 1); this.renderItems(); this.scheduleSave(); };
-      const inc = row.createEl('button', { cls: 'wl-iconbtn', text: '›' });
-      inc.setAttr('title', '들여쓰기');
-      inc.onclick = () => { it.depth = Math.min(it.depth + 1, 6); this.renderItems(); this.scheduleSave(); };
+      for (let d = 0; d < it.depth; d++) row.createSpan({ cls: 'wl-guide' });
 
-      {
-        const sel = row.createEl('select', { cls: 'wl-status' });
-        sel.createEl('option', { text: '—', value: '' });
-        let known = false;
-        for (const st of this.statuses) {
-          const opt = sel.createEl('option', { text: this.statusInline(st.label), value: st.label });
-          opt.setAttr('title', st.label);
-          if (st.label === it.status) known = true;
-        }
-        if (it.status && !known) sel.createEl('option', { text: this.statusInline(it.status) || it.status, value: it.status });
-        sel.value = it.status || '';
-        sel.setAttr('title', '말머리(상태) 선택');
-        sel.onchange = () => { it.status = sel.value || null; this.renderItems(); this.scheduleSave(); };
+      const sel = row.createEl('select', { cls: 'wl-status ' + this.statusColorClass(it.status) });
+      sel.createEl('option', { text: '—', value: '' });
+      let known = false;
+      for (const st of this.statuses) {
+        const opt = sel.createEl('option', { text: this.statusInline(st.label), value: st.label });
+        opt.setAttr('title', st.label);
+        if (st.label === it.status) known = true;
       }
+      if (it.status && !known) sel.createEl('option', { text: this.statusInline(it.status) || it.status, value: it.status });
+      sel.value = it.status || '';
+      sel.setAttr('title', '말머리(상태) 선택');
+      sel.onchange = () => { it.status = sel.value || null; this.renderItems(); this.scheduleSave(); };
 
       const txt = row.createEl('input', { cls: 'wl-text', attr: { type: 'text' } });
       txt.value = it.text;
       txt.oninput = () => { it.text = txt.value; this.updatePreview(); this.scheduleSave(); };
       txt.onkeydown = (e) => {
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          it.depth = e.shiftKey ? Math.max(0, it.depth - 1) : Math.min(it.depth + 1, 6);
+          this._focusIdx = this.items.indexOf(it);
+          this.renderItems();
+          this.scheduleSave();
+          return;
+        }
         if (e.key !== 'Enter') return;
         e.preventDefault();
         const at = this.items.indexOf(it);
@@ -435,7 +521,17 @@ class WorkLogView extends ItemView {
       };
       if (this._focusIdx === idx) focusEl = txt;
 
-      const del = row.createEl('button', { cls: 'wl-iconbtn wl-del', text: '✕' });
+      const acts = row.createDiv('wl-rowacts');
+      const dec = acts.createEl('button', { cls: 'wl-iconbtn' });
+      icon(dec, 'indent-decrease', '‹');
+      dec.setAttr('title', '내어쓰기 (Shift+Tab)');
+      dec.onclick = () => { it.depth = Math.max(0, it.depth - 1); this.renderItems(); this.scheduleSave(); };
+      const inc = acts.createEl('button', { cls: 'wl-iconbtn' });
+      icon(inc, 'indent-increase', '›');
+      inc.setAttr('title', '들여쓰기 (Tab)');
+      inc.onclick = () => { it.depth = Math.min(it.depth + 1, 6); this.renderItems(); this.scheduleSave(); };
+      const del = acts.createEl('button', { cls: 'wl-iconbtn wl-del' });
+      icon(del, 'x', '✕');
       del.setAttr('title', '삭제');
       del.onclick = () => { this.items.splice(this.items.indexOf(it), 1); this.renderItems(); this.scheduleSave(); };
     });
@@ -444,13 +540,26 @@ class WorkLogView extends ItemView {
     this._focusIdx = null;
   }
 
-  moveItem(from, to) {
-    if (from === null || from === to || from < 0 || to < 0) return;
+  // pos는 항목 사이의 삽입 지점(0 = 맨 앞, items.length = 맨 뒤)이다.
+  setDropTarget(pos) {
+    if (this._dropPos === pos) return;
+    this._dropPos = pos;
+    const rows = this.itemsEl.findAll('.wl-item');
+    rows.forEach(r => { r.removeClass('dropbefore'); r.removeClass('dropafter'); });
+    if (pos === null || !rows.length) return;
+    const at = rows.find(r => Number(r.dataset.idx) >= pos);
+    if (at) at.addClass('dropbefore');
+    else rows[rows.length - 1].addClass('dropafter');
+  }
+
+  moveItemTo(from, pos) {
+    this.setDropTarget(null);
+    if (from === null || pos === null || from < 0) return;
+    if (pos === from || pos === from + 1) return;
     const moved = this.items[from];
-    const target = this.items[to];
+    if (!moved) return;
     this.items.splice(from, 1);
-    const ti = this.items.indexOf(target);
-    this.items.splice(ti < 0 ? this.items.length : ti, 0, moved);
+    this.items.splice(pos > from ? pos - 1 : pos, 0, moved);
     this.renderItems();
     this.scheduleSave();
   }
@@ -459,8 +568,9 @@ class WorkLogView extends ItemView {
   renderBlockers() {
     const box = this.blockersEl;
     box.empty();
+    this.blockerHintEl.setText(`비우면 ${this.s.blockerDefault} (없음)`);
     if (this.blockers.length === 0) {
-      box.createDiv({ cls: 'wl-empty', text: '블로커 없음 (저장 시 🫥).' });
+      box.createDiv({ cls: 'wl-empty', text: `블로커 없음 (저장 시 ${this.s.blockerDefault}).` });
       this.updatePreview();
       this._focusBlockerIdx = null;
       return;
@@ -469,8 +579,8 @@ class WorkLogView extends ItemView {
     this.blockers.forEach((bl) => {
       const idx = this.blockers.indexOf(bl);
       const row = box.createDiv('wl-item');
-      row.createSpan({ cls: 'wl-grip', text: '•' });
-      const txt = row.createEl('input', { cls: 'wl-text', attr: { type: 'text', placeholder: '블로커 입력 (비우면 🫥)' } });
+      row.createSpan({ cls: 'wl-bullet', text: '•' });
+      const txt = row.createEl('input', { cls: 'wl-text', attr: { type: 'text', placeholder: `블로커 입력 (비우면 ${this.s.blockerDefault})` } });
       txt.value = bl.text;
       txt.oninput = () => { bl.text = txt.value; this.updatePreview(); this.scheduleSave(); };
       txt.onkeydown = (e) => {
@@ -483,7 +593,9 @@ class WorkLogView extends ItemView {
         this.scheduleSave();
       };
       if (this._focusBlockerIdx === idx) focusEl = txt;
-      const del = row.createEl('button', { cls: 'wl-iconbtn wl-del', text: '✕' });
+      const acts = row.createDiv('wl-rowacts');
+      const del = acts.createEl('button', { cls: 'wl-iconbtn wl-del' });
+      icon(del, 'x', '✕');
       del.setAttr('title', '삭제');
       del.onclick = () => { this.blockers.splice(this.blockers.indexOf(bl), 1); this.renderBlockers(); this.scheduleSave(); };
     });
@@ -494,12 +606,14 @@ class WorkLogView extends ItemView {
 
   /* ---- 미리보기 ---- */
   updatePreview() {
-    this.previewEl.setText(buildBlock(this.dateStr, this.items, this.blockers, this.s.blockerDefault, s => this.statusTag(s)));
+    const md = buildBlock(this.dateStr, this.items, this.blockers, this.s.blockerDefault, s => this.statusTag(s));
+    this.previewEl.setText(md);
+    if (this.previewLinesEl) this.previewLinesEl.setText(`${md.split('\n').length}줄`);
   }
 
   /* ---- Slack 복사 ---- */
   async copySlackFromEditor() {
-    const skipDone = this.skipDoneEl.checked;
+    const skipDone = this.skipDone;
     const used = this.items.filter(it => !(skipDone && this.isDone(it)));
     const dispFor = (s) => { const d = this.slackInline(s); return d ? d + ' ' : ''; };
     const bl = this.blockers.map(x => ({ depth: 0, text: x.text })).filter(x => x.text.trim());
@@ -512,40 +626,44 @@ class WorkLogView extends ItemView {
   async refreshTarget() {
     this.editMode = false;
     this._dirty = false;
-    this.editBanner.hide();
-    this.dupWarnEl.setText('');
-    if (this.saveStatusEl) this.saveStatusEl.setText('');
+    this.setSaveStatus('');
+    this.barEl.removeClass('editing');
+    this.backTodayBtn.hide();
     const info = this.targetInfo(this.dateStr);
-    this.targetPathEl.setText(`${this.s.basePath}/${info.dir}/${info.file}`);
+    this.setFileLabel(info);
+    this.setWeekday();
 
     const text = await this.readFile(info);
-    let sourceText = text, sourceLabel = '현재 분기 파일', listLabel = info.file;
+    let sourceText = text, carryPrefix = '', listLabel = info.file;
     this.targetBadgeEl.empty();
     if (text === null) {
-      this.targetBadgeEl.createSpan({ cls: 'wl-badge new', text: '새 분기 파일' });
+      this.targetBadgeEl.createSpan({ cls: 'wl-badge new', text: '새 분기' });
       const prev = this.prevQuarterInfo(info);
       sourceText = await this.readFile(prev);
-      sourceLabel = sourceText !== null ? `이전 분기 (${prev.file})` : '없음 (빈 항목)';
+      carryPrefix = sourceText !== null ? '이전 분기 ' : '';
       listLabel = sourceText !== null ? prev.file : info.file;
-    } else {
-      this.targetBadgeEl.createSpan({ cls: 'wl-badge ok', text: '기존 파일' });
     }
 
     this.items = [];
+    let carryText = '';
     if (sourceText) {
       const blocks = this.parse(sourceText);
       if (blocks.length > 0) {
         this.items = blocks[0].todo.map(it => ({ depth: it.depth, status: it.status, text: it.text }));
-        sourceLabel += ` · ${blocks[0].date} 에서`;
+        carryText = `${carryPrefix}${blocks[0].date}에서 ${this.items.length}건 불러옴`;
       }
     }
-    this.carrySourceEl.setText(sourceLabel);
+    this.setCarry(carryText);
     this.blockers = [{ text: this.s.blockerDefault }];
 
     this.listBlocks = sourceText ? this.parse(sourceText) : [];
-    this.listFileEl.setText(this.listBlocks.length ? listLabel : '기록 없음');
+    this.setListLabel(listLabel);
     this.renderSidebar();
-    this.checkDuplicate(text);
+
+    const idx = this.listBlocks.findIndex(b => b.date === fmtSlash(parseDateInput(this.dateStr)));
+    if (idx >= 0) { await this.selectHistory(idx); return; }
+
+    this.setSaveStatus('unsaved');
     this.renderItems();
     this.renderBlockers();
   }
@@ -555,13 +673,14 @@ class WorkLogView extends ItemView {
     const box = this.dateListEl;
     box.empty();
     if (!this.listBlocks.length) { box.createDiv({ cls: 'wl-empty', text: '기록 없음' }); return; }
+    const today = fmtSlash(parseDateInput(todayStr()));
     this.listBlocks.forEach((b, i) => {
       const total = b.todo.length;
-      const done = b.todo.filter(it => this.isDone(it)).length;
       const sel = b.date === this.selectedDate;
       const el = box.createDiv('wl-date-item' + (sel ? ' sel' : ''));
-      el.createDiv({ cls: 'd', text: b.date });
-      el.createDiv({ cls: 'meta', text: total ? `${total}건${done ? ` · 완료 ${done}` : ''}` : '비어있음' });
+      el.createSpan({ cls: 'd', text: b.date });
+      if (b.date === today) el.createSpan({ cls: 'wl-today-tag', text: '오늘' });
+      el.createSpan({ cls: 'wl-num', text: total ? `${total}건` : '비어있음' });
       el.onclick = () => this.selectHistory(i);
     });
   }
@@ -579,30 +698,14 @@ class WorkLogView extends ItemView {
     this.blockers = bl.length ? bl.map(t => ({ text: t })) : [{ text: this.s.blockerDefault }];
 
     this.enterEditChrome(b.date);
-    if (this.saveStatusEl) this.saveStatusEl.setText('');
+    this.setSaveStatus('');
     this.renderItems();
     this.renderBlockers();
     this.renderSidebar();
   }
 
   async goToday() {
-    await this.flushSave();
-    this.dateStr = todayStr();
-    this.dateInput.value = this.dateStr;
-    this.selectedDate = null;
-    this.refreshTarget();
-  }
-
-  checkDuplicate(text) {
-    const date = fmtSlash(parseDateInput(this.dateStr));
-    const dup = text && this.parse(text).some((b, i) => i === 0 && b.date === date);
-    if (dup) {
-      this.dupWarnEl.setText(`최상단 ${date} 블록이 있어 "오늘 대체" 시 갱신됩니다.`);
-      this.appendBtn.setText('오늘 대체');
-    } else {
-      this.dupWarnEl.setText('');
-      this.appendBtn.setText('오늘 추가');
-    }
+    await this.gotoDate(todayStr());
   }
 
   /* ---- 저장 ---- */
@@ -610,19 +713,19 @@ class WorkLogView extends ItemView {
     this._dirty = true;
     this.setSaveStatus('dirty');
     if (this._saveTimer) clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => { this._saveTimer = null; this.persist({ manual: false }); }, 600);
+    this._saveTimer = setTimeout(() => { this._saveTimer = null; this.persist(); }, 600);
   }
 
   async flushSave() {
     if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
     if (this._savePromise) { try { await this._savePromise; } catch (e) { /* persist가 자체 처리 */ } }
-    if (this._dirty) await this.persist({ manual: false });
+    if (this._dirty) await this.persist();
   }
 
   // 현재 편집 내용을 dateStr 분기 파일의 해당 날짜 블록에 기록(제자리 갱신 또는 prepend).
   // 자동 저장은 편집기 DOM을 다시 그리지 않아 입력 포커스를 유지한다.
   // skipDone을 끄고 저장해 화면에서 숨긴 완료 항목이 파일에서 삭제되지 않게 한다.
-  async persist({ manual = false } = {}) {
+  async persist() {
     if (this._saving) { this._dirty = true; return this._savePromise; }
     this._saving = true;
     this._dirty = false;
@@ -636,7 +739,6 @@ class WorkLogView extends ItemView {
       try {
         let existing = await this.readFile(info);
         if (existing === null) existing = '';
-        const existed = this.parse(existing).some(b => b.date === date);
         const newText = writeBlockInto(existing, date, block);
         await this.writeFile(info, newText);
 
@@ -645,12 +747,11 @@ class WorkLogView extends ItemView {
           this.listBlocks = this.parse(newText);
           this.selectedDate = date;
           this.editMode = true;
-          this.listFileEl.setText(this.listBlocks.length ? info.file : '기록 없음');
+          this.setListLabel(info.file);
           this.renderSidebar();
           this.enterEditChrome(date);
           this.setSaveStatus('saved');
         }
-        if (manual) new Notice(`✅ ${date} ${existed ? '저장됨' : '추가됨'} → ${info.file}`);
       } catch (e) {
         this.setSaveStatus('error');
         new Notice('쓰기 실패: ' + (e && e.message || e));
@@ -663,38 +764,29 @@ class WorkLogView extends ItemView {
     return this._savePromise;
   }
 
-  // 명시적 저장 버튼: 저장 후 해당 날짜 기록으로 이동(편집 모드로 전환).
-  // 디바운스 타이머를 취소하고 진행 중 저장만 기다린 뒤 한 번만 기록한다(이중 쓰기 방지).
-  async manualSave() {
-    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
-    if (this._savePromise) { try { await this._savePromise; } catch (e) { /* persist가 자체 처리 */ } }
-    await this.persist({ manual: true });
-    const date = fmtSlash(parseDateInput(this.dateStr));
-    const idx = this.listBlocks.findIndex(b => b.date === date);
-    if (idx >= 0) await this.selectHistory(idx);
-  }
-
   // 저장 후/기록 선택 후 상단·하단 UI를 편집 상태로 맞춘다(편집기 항목은 다시 그리지 않음).
   enterEditChrome(date) {
     const isToday = date === fmtSlash(parseDateInput(todayStr()));
     const info = this.targetInfo(this.dateStr);
-    this.targetPathEl.setText(`${this.s.basePath}/${info.dir}/${info.file}`);
+    this.setFileLabel(info);
+    this.setWeekday();
+    this.setCarry('');
     this.targetBadgeEl.empty();
-    this.targetBadgeEl.createSpan({ cls: 'wl-badge edit', text: isToday ? '오늘' : '편집' });
-    this.carrySourceEl.setText(isToday ? `오늘 · ${date}` : `편집 중 · ${date}`);
     if (isToday) {
-      this.editBanner.hide();
+      this.barEl.removeClass('editing');
+      this.backTodayBtn.hide();
+      this.targetBadgeEl.createSpan({ cls: 'wl-badge edit', text: '오늘' });
     } else {
-      this.editBanner.show();
-      this.editBannerText.setText(`기존 기록 편집 중 · ${date}`);
+      this.barEl.addClass('editing');
+      this.backTodayBtn.show();
+      this.targetBadgeEl.createSpan({ cls: 'wl-badge edit', text: '지난 기록 편집 중' });
     }
-    this.appendBtn.setText('저장');
-    this.dupWarnEl.setText('');
   }
 
   setSaveStatus(state) {
     if (!this.saveStatusEl) return;
     const map = {
+      unsaved: '아직 저장하지 않음',
       dirty: '편집 중…',
       saving: '저장 중…',
       saved: `자동 저장됨 · ${nowTimeStr()}`,
@@ -702,6 +794,10 @@ class WorkLogView extends ItemView {
     };
     this.saveStatusEl.setText(map[state] || '');
     this.saveStatusEl.toggleClass('err', state === 'error');
+    if (this.saveDotEl) {
+      ['unsaved', 'dirty', 'saving', 'saved', 'error'].forEach(k => this.saveDotEl.removeClass(k));
+      if (map[state]) this.saveDotEl.addClass(state);
+    }
   }
 }
 
