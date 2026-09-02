@@ -3,3 +3,9 @@
 
 # macOS
 .DS_Store
+
+# Obsidian 플러그인 사용자 설정 (머신별)
+data.json
+
+# 디자인 작업 파일
+.claude/design/
