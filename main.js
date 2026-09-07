@@ -31,6 +31,16 @@ function icon(el, name, fallback) {
   if (!el.firstElementChild) el.setText(fallback);
 }
 
+function bindDragHandle(row, handle) {
+  row.draggable = false;
+  const release = () => { row.draggable = false; };
+  handle.addEventListener('mousedown', () => {
+    row.draggable = true;
+    document.addEventListener('mouseup', release, { once: true });
+  });
+  row.addEventListener('dragend', release);
+}
+
 /* ===================== 순수 로직 (HTML 버전 이식) ===================== */
 const INDENT_UNIT = '    ';
 const DATE_RE = /^(\d{4})\/(\d{2})\/(\d{2})\s*$/;
@@ -470,7 +480,10 @@ class WorkLogView extends ItemView {
       const row = box.createDiv('wl-item' + (done ? ' done' : ''));
 
       row.dataset.idx = String(idx);
-      row.draggable = true;
+      const grip = row.createSpan({ cls: 'wl-grip', text: '⠿' });
+      grip.setAttr('title', '드래그하여 순서 변경');
+      bindDragHandle(row, grip);
+
       row.addEventListener('dragstart', (e) => { this.dragSrcIdx = idx; e.dataTransfer.effectAllowed = 'move'; row.addClass('dragging'); });
       row.addEventListener('dragend', () => { this.dragSrcIdx = null; row.removeClass('dragging'); this.setDropTarget(null); });
       row.addEventListener('dragover', (e) => {
@@ -480,9 +493,6 @@ class WorkLogView extends ItemView {
         this.setDropTarget(idx + (e.clientY > r.top + r.height / 2 ? 1 : 0));
       });
       row.addEventListener('drop', (e) => { e.preventDefault(); this.moveItemTo(this.dragSrcIdx, this._dropPos); });
-
-      const grip = row.createSpan({ cls: 'wl-grip', text: '⠿' });
-      grip.setAttr('title', '드래그하여 순서 변경');
 
       for (let d = 0; d < it.depth; d++) row.createSpan({ cls: 'wl-guide' });
 
@@ -902,7 +912,10 @@ class WorkLogSettingTab extends PluginSettingTab {
 
     statuses.forEach((st, i) => {
       const row = list.createDiv('wl-se-row');
-      row.draggable = true;
+      const handle = row.createSpan({ cls: 'wl-se-handle', text: '⠿' });
+      handle.setAttr('title', '드래그하여 순서 변경');
+      bindDragHandle(row, handle);
+
       row.addEventListener('dragstart', (e) => { this._dragFrom = i; e.dataTransfer.effectAllowed = 'move'; row.addClass('dragging'); });
       row.addEventListener('dragend', () => { this._dragFrom = null; row.removeClass('dragging'); list.findAll('.dragover').forEach(el => el.removeClass('dragover')); });
       row.addEventListener('dragover', (e) => { e.preventDefault(); row.addClass('dragover'); });
@@ -916,9 +929,6 @@ class WorkLogSettingTab extends PluginSettingTab {
         statuses.splice(to, 0, moved);
         await this.commitStatuses({ rerender: true });
       });
-
-      const handle = row.createSpan({ cls: 'wl-se-handle', text: '⠿' });
-      handle.setAttr('title', '드래그하여 순서 변경');
 
       const labelInput = row.createEl('input', { cls: 'wl-se-label', attr: { type: 'text', placeholder: '라벨' } });
       labelInput.value = st.label;
